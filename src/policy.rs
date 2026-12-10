@@ -285,6 +285,12 @@ impl Policy {
             self.current.gpu,
             &self.unusable,
         );
+        let _span = ouro_runtime::perf_span!(
+            "gpu.decide",
+            plan = %self.current.plan_raw,
+            reason = target_reason.as_str()
+        )
+        .entered();
 
         if target_gpu == self.current.gpu && target_reason == self.current.reason {
             self.pending_deadline = None;

@@ -215,6 +215,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,23 +370,47 @@ dependencies = [
 name = "ouro-gpu"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "ouro-config 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroConfig.git?rev=3b54bbd4fa72fff922ba04aec049784c0861483d)",
+ "ouro-ipc 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroIPC.git?rev=b6b8f2666ab45faa7a7235904020fa44d39acfa2)",
  "ouro-render",
  "ouro-runtime",
  "ouro-system",
+ "ouro-test",
  "proptest",
+ "rustix",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
+ "zbus",
 ]
 
 [[package]]
 name = "ouro-ipc"
 version = "0.1.0"
-source = "git+https://github.com/Moins-Technologies-Inc/OuroIPC.git?rev=4b9297524e138f425fe23df0d4e8077f944a7af8#4b9297524e138f425fe23df0d4e8077f944a7af8"
+source = "git+https://github.com/Moins-Technologies-Inc/OuroIPC.git?rev=b6b8f2666ab45faa7a7235904020fa44d39acfa2#b6b8f2666ab45faa7a7235904020fa44d39acfa2"
 dependencies = [
+ "futures-core",
  "ouro-config 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroConfig.git?rev=9034dc7fe195c87cf2a26de4f7173dbb79c359de)",
  "ouro-runtime",
+ "rustix",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
+name = "ouro-ipc"
+version = "0.1.0"
+source = "git+https://github.com/Moins-Technologies-Inc/OuroIPC.git?rev=e2d90788bcac1fbed139358d089ed17c58a23b8e#e2d90788bcac1fbed139358d089ed17c58a23b8e"
+dependencies = [
+ "futures-core",
+ "ouro-config 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroConfig.git?rev=9034dc7fe195c87cf2a26de4f7173dbb79c359de)",
+ "ouro-runtime",
+ "rustix",
  "serde",
  "thiserror",
  "tokio",
@@ -422,13 +452,37 @@ dependencies = [
 [[package]]
 name = "ouro-system"
 version = "0.1.0"
-source = "git+https://github.com/Moins-Technologies-Inc/OuroSystem.git?rev=5e012a9c62f444aa46035887fb5b8a18198beaf9#5e012a9c62f444aa46035887fb5b8a18198beaf9"
+source = "git+https://github.com/Moins-Technologies-Inc/OuroSystem.git?rev=93c38aba0fb872265d2a6b38ae317fac0eab2326#93c38aba0fb872265d2a6b38ae317fac0eab2326"
 dependencies = [
+ "futures-core",
  "ouro-config 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroConfig.git?rev=9034dc7fe195c87cf2a26de4f7173dbb79c359de)",
- "ouro-ipc",
+ "ouro-ipc 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroIPC.git?rev=e2d90788bcac1fbed139358d089ed17c58a23b8e)",
  "ouro-runtime",
+ "rustix",
  "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
+ "tracing",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "ouro-test"
+version = "0.1.0"
+source = "git+https://github.com/Moins-Technologies-Inc/OuroTest.git?rev=b9df1ee18d4964b5044d6fddb427bc451e8b296b#b9df1ee18d4964b5044d6fddb427bc451e8b296b"
+dependencies = [
+ "futures-core",
+ "ouro-runtime",
+ "rustix",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml_edit",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]
@@ -568,6 +622,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -718,8 +785,20 @@ dependencies = [
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
+ "tokio-macros",
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1011,6 +1090,18 @@ checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zruntime"

@@ -28,5 +28,6 @@ allow-git = [
     "https://github.com/Moins-Technologies-Inc/OuroRender.git",
     "https://github.com/Moins-Technologies-Inc/OuroRuntime.git",
     "https://github.com/Moins-Technologies-Inc/OuroSystem.git",
+    "https://github.com/Moins-Technologies-Inc/OuroTest.git",
     "https://github.com/Moins-Technologies-Inc/OuroTheme.git",
 ]
