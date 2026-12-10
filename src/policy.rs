@@ -52,6 +52,7 @@ pub struct Policy {
     switchable: bool,
     on_ac: bool,
     plan: Option<PlanReading>,
+    last_known_plan: Option<PowerPlan>,
     unusable: BTreeSet<GpuChoice>,
     current: Decision,
     warned_unknown_raw: BTreeSet<String>,
@@ -115,11 +116,13 @@ impl Policy {
             warned_unknown_raw.insert(raw);
         }
 
+        let last_known_plan = plan.as_ref().and_then(|r| r.plan);
         Self {
             config,
             switchable,
             on_ac,
             plan,
+            last_known_plan,
             unusable,
             current,
             warned_unknown_raw,
@@ -168,6 +171,9 @@ impl Policy {
         let current_raw = self.plan.as_ref().map(|r| r.raw.as_ref()).unwrap_or("");
         let adopted = file.adopt_unusable_for_plan(current_plan, current_raw);
 
+        if current_plan.is_none() {
+            self.last_known_plan = file.plan;
+        }
         self.unusable = adopted;
         self.current.generation = self.current.generation.max(file.generation);
         let (gpu, reason) = compute_target(
@@ -175,7 +181,7 @@ impl Policy {
             self.switchable,
             self.on_ac,
             self.plan.as_ref(),
-            self.current.gpu,
+            file.decision,
             &self.unusable,
         );
         self.current.gpu = gpu;
@@ -185,8 +191,6 @@ impl Policy {
 
     /// Handle a new [`PlanReading`] from `CORE-012e` (`R18`, `R77-2`).
     pub fn on_plan_reading(&mut self, reading: PlanReading, now: Instant) -> PolicyOutput {
-        let prev_plan = self.plan.as_ref().and_then(|r| r.plan);
-
         if reading.plan.is_none() {
             let raw = reading.raw.to_string();
             if !raw.is_empty() && self.warned_unknown_raw.insert(raw.clone()) {
@@ -202,9 +206,10 @@ impl Policy {
         }
 
         // A real plan change clears any previously marked unusable GPUs (R77-2).
-        if reading.plan != prev_plan {
+        if reading.plan != self.last_known_plan {
             self.unusable.clear();
         }
+        self.last_known_plan = reading.plan;
         self.plan = Some(reading);
         self.sync_plan_metadata();
         self.evaluate(now, true)

@@ -13,8 +13,8 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("ouro-gpu supports Linux only (owner rule Q6)");
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+compile_error!("ouro-gpu supports Linux x86_64 only (owner rule Q6)");
 
 mod decision_file;
 mod detect;

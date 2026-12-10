@@ -1,7 +1,7 @@
 //! Launcher environment, `OURO_GPU_LAUNCH` marker, override detection, and `apply_launch_env`
 //! pre-thread hook (`CORE-002` acceptances 8 & 11, E14).
 
-use crate::decision_file::{decision_file_path, read_decision_file};
+use crate::decision_file::{decision_file_path_from_runtime_dir, read_decision_file};
 use crate::detect::{
     HostProbePaths, detect_host_sysfs_only, is_on_ac_sysfs, read_platform_profile_sysfs,
 };
@@ -195,7 +195,7 @@ pub fn build_launch_env(
 pub fn apply_launch_env(ctx: &PreThreadCtx) -> Result<HookOutput, HookError> {
     let config = load_cached_render_config();
     let paths = HostProbePaths::system();
-    let decision_path = decision_file_path();
+    let decision_path = decision_file_path_from_runtime_dir(ctx.env("XDG_RUNTIME_DIR").as_deref());
 
     match decision_path {
         Some(ref path) => apply_launch_env_with(&paths, path, &config, |name| ctx.env(name)),
@@ -241,6 +241,22 @@ where
         .map_err(|err| HookError::failed("ouro-gpu", format!("host detection failed: {err}")))?;
 
     let mut notes = Vec::new();
+    let switchable = host.is_switchable(*config.gpu().require_rtd3());
+    if !switchable || !*config.auto_switch() {
+        if let Some(reason) = host.inactive_reason(*config.gpu().require_rtd3()) {
+            notes.push(HookNote::warn("ouro-gpu", reason));
+        } else {
+            notes.push(HookNote::debug(
+                "ouro-gpu",
+                "host is not switchable or auto_switch disabled; leaving GPU env unfiltered",
+            ));
+        }
+        return Ok(HookOutput {
+            set_env: Vec::new(),
+            notes,
+        });
+    }
+
     let decision_from_file = match read_decision_file(decision_path) {
         Ok(Some(file)) => Some(file),
         Ok(None) => None,
@@ -256,22 +272,6 @@ where
     let (gpu, generation, source_label) = if let Some(file) = decision_from_file {
         (file.decision, file.generation, "file")
     } else {
-        let switchable = host.is_switchable(*config.gpu().require_rtd3());
-        if !switchable || !*config.auto_switch() {
-            if let Some(reason) = host.inactive_reason(*config.gpu().require_rtd3()) {
-                notes.push(HookNote::warn("ouro-gpu", reason));
-            } else {
-                notes.push(HookNote::debug(
-                    "ouro-gpu",
-                    "host is not switchable or auto_switch disabled; leaving GPU env unfiltered",
-                ));
-            }
-            return Ok(HookOutput {
-                set_env: Vec::new(),
-                notes,
-            });
-        }
-
         let plan = read_platform_profile_sysfs(&paths.platform_profile_path).unwrap_or(None);
         let on_ac = is_on_ac_sysfs(&paths.power_supply_dir)
             .unwrap_or(None)

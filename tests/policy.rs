@@ -1,6 +1,6 @@
 //! Policy state machine unit and property tests (`CORE-002` acceptance 2, R18, R77-2).
 
-use ouro_gpu::{DecisionReason, GpuChoice, Policy, PolicyOutput, ProcessState};
+use ouro_gpu::{DecisionFile, DecisionReason, GpuChoice, Policy, PolicyOutput, ProcessState};
 use ouro_render::config::RenderConfig;
 use ouro_system::power::{PlanReading, PlanSourceKind, PowerPlan};
 use proptest::prelude::*;
@@ -267,11 +267,8 @@ proptest! {
     fn prop_handover_determinism(
         switchable in any::<bool>(),
         on_ac in any::<bool>(),
-        plan in prop_oneof![
-            Just(PowerPlan::Performance),
-            Just(PowerPlan::Balanced),
-            Just(PowerPlan::PowerSaver),
-        ],
+        plan in arb_plan(),
+        prior_gpu in prop_oneof![Just(GpuChoice::Discrete), Just(GpuChoice::Integrated)],
         discrete_unusable in any::<bool>(),
         integrated_unusable in any::<bool>(),
     ) {
@@ -282,10 +279,156 @@ proptest! {
         if integrated_unusable {
             unusable.insert(GpuChoice::Integrated);
         }
-        let r = reading(Some(plan), "raw");
-        let p1 = Policy::with_unusable(RenderConfig::default(), switchable, on_ac, Some(r.clone()), unusable.clone());
-        let p2 = Policy::with_unusable(RenderConfig::default(), switchable, on_ac, Some(r), unusable);
+        let raw = match plan {
+            Some(PowerPlan::Performance) => "performance",
+            Some(PowerPlan::Balanced) => "balanced",
+            Some(PowerPlan::PowerSaver) => "low-power",
+            None => "custom",
+        };
+        let r = reading(plan, raw);
+        let file = DecisionFile {
+            decision: prior_gpu,
+            generation: 4,
+            reason: DecisionReason::Plan,
+            plan,
+            plan_raw: raw.to_owned(),
+            unusable: unusable.clone(),
+        };
+
+        let mut p1 = Policy::new(RenderConfig::default(), switchable, on_ac, Some(r.clone()));
+        p1.adopt_decision_file(&file);
+
+        let mut p2 = Policy::new(RenderConfig::default(), switchable, on_ac, Some(r));
+        p2.adopt_decision_file(&file);
+
         prop_assert_eq!(p1.current().gpu, p2.current().gpu);
         prop_assert_eq!(p1.current().reason, p2.current().reason);
+        prop_assert_eq!(&p1.current().unusable, &p2.current().unusable);
+
+        if plan.is_none() && switchable && !on_ac && !unusable.contains(&prior_gpu) {
+            prop_assert_eq!(p1.current().gpu, prior_gpu);
+        }
     }
+}
+
+#[test]
+fn unusable_survives_plan_none_and_return_to_same_plan_f3() {
+    let t0 = Instant::now();
+    let mut policy = default_switchable_policy(); // Performance -> Discrete
+    assert_eq!(policy.current().gpu, GpuChoice::Discrete);
+
+    let out = policy.report_process_state(GpuChoice::Discrete, ProcessState::Failed, t0);
+    assert!(matches!(out, PolicyOutput::Changed(ref d) if d.gpu == GpuChoice::Integrated));
+    assert!(policy.current().unusable.contains(&GpuChoice::Discrete));
+
+    // Transient unknown/custom plan -> keeps decision and unusable.
+    assert_eq!(
+        policy.on_plan_reading(reading(None, "custom"), t0 + Duration::from_secs(2)),
+        PolicyOutput::Unchanged
+    );
+    assert!(policy.current().unusable.contains(&GpuChoice::Discrete));
+
+    // Returning to the same known plan (Performance) must NOT clear unusable!
+    assert_eq!(
+        policy.on_plan_reading(
+            reading(Some(PowerPlan::Performance), "performance"),
+            t0 + Duration::from_secs(5),
+        ),
+        PolicyOutput::Unchanged
+    );
+    assert!(
+        policy.current().unusable.contains(&GpuChoice::Discrete),
+        "returning to Performance after None(custom) must not clear unusable"
+    );
+    assert_eq!(policy.current().gpu, GpuChoice::Integrated);
+
+    // Changing to a genuinely different known plan clears unusable.
+    let _ = policy.on_plan_reading(
+        reading(Some(PowerPlan::PowerSaver), "low-power"),
+        t0 + Duration::from_secs(10),
+    );
+    assert!(policy.current().unusable.is_empty());
+}
+
+#[test]
+fn handover_under_plan_none_and_raw_synonyms_preserves_decision_and_unusable_f3() {
+    // 1. Handover under None("custom") with file.decision == Integrated must not flip to Discrete.
+    let file_custom = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 3,
+        reason: DecisionReason::Plan,
+        plan: None,
+        plan_raw: "custom".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    let mut policy_custom = Policy::new(
+        RenderConfig::default(),
+        true,
+        false,
+        Some(reading(None, "custom")),
+    );
+    policy_custom.adopt_decision_file(&file_custom);
+    assert_eq!(
+        policy_custom.current().gpu,
+        GpuChoice::Integrated,
+        "handover under None(custom) must preserve file.decision=Integrated"
+    );
+
+    // 2. Handover during None("custom") when file recorded Performance + Discrete unusable:
+    //    must keep Discrete unusable and keep it when Performance returns.
+    let mut unusable = BTreeSet::new();
+    unusable.insert(GpuChoice::Discrete);
+    let file_perf = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 7,
+        reason: DecisionReason::Unusable,
+        plan: Some(PowerPlan::Performance),
+        plan_raw: "performance".to_owned(),
+        unusable,
+    };
+    let mut policy_none = Policy::new(
+        RenderConfig::default(),
+        true,
+        false,
+        Some(reading(None, "custom")),
+    );
+    policy_none.adopt_decision_file(&file_perf);
+    assert!(
+        policy_none
+            .current()
+            .unusable
+            .contains(&GpuChoice::Discrete),
+        "handover under None(custom) must keep unusable from file with Some(plan)"
+    );
+    assert_eq!(policy_none.current().gpu, GpuChoice::Integrated);
+
+    // Performance returns after handover -> still same last_known_plan, unusable stays!
+    let t0 = Instant::now();
+    assert_eq!(
+        policy_none.on_plan_reading(
+            reading(Some(PowerPlan::Performance), "high-performance"),
+            t0
+        ),
+        PolicyOutput::Unchanged
+    );
+    assert!(
+        policy_none
+            .current()
+            .unusable
+            .contains(&GpuChoice::Discrete)
+    );
+    assert_eq!(policy_none.current().gpu, GpuChoice::Integrated);
+
+    // 3. Raw synonym handover: same Some(Performance), different plan_raw -> keeps unusable.
+    let mut policy_syn = Policy::new(
+        RenderConfig::default(),
+        true,
+        false,
+        Some(reading(Some(PowerPlan::Performance), "high-performance")),
+    );
+    policy_syn.adopt_decision_file(&file_perf);
+    assert!(
+        policy_syn.current().unusable.contains(&GpuChoice::Discrete),
+        "raw synonym for same PowerPlan must preserve unusable on handover"
+    );
 }

@@ -1,10 +1,12 @@
 //! Decision file, env-override detection, marker round-trip, and `apply_launch_env` tests
 //! (`CORE-002` acceptances 8 & 11, R77-2, E14).
 
+use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
 use ouro_gpu::{
-    DecisionFile, DecisionReason, GpuChoice, HostProbePaths, IntegratedVendor, LaunchMarker,
-    OVERRIDE_ENV_VARS, Policy, apply_launch_env, apply_launch_env_with, detect_foreign_overrides,
-    icd_select_glob, read_decision_file, write_decision_file,
+    DecisionFile, DecisionReason, GpuChoice, GpuError, HostProbePaths, IntegratedVendor,
+    LaunchMarker, OVERRIDE_ENV_VARS, Policy, RTD3_DISABLED_MESSAGE, apply_launch_env,
+    apply_launch_env_with, decision_file_path, detect_foreign_overrides, icd_select_glob,
+    read_decision_file, write_decision_file,
 };
 use ouro_render::config::RenderConfig;
 use ouro_runtime::child_env::{LAUNCH_MARKER, REEXEC_MARKER};
@@ -340,4 +342,311 @@ fn apply_launch_env_non_switchable_host_without_decision_file_sets_nothing() {
 
     let out = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
     assert!(out.set_env.is_empty());
+}
+
+fn single_gpu_sysfs(tmp: &TempDir, vendor: &str, with_battery: bool) -> HostProbePaths {
+    let root = tmp.path();
+    let pci = root.join("sys/bus/pci/devices");
+    let ps = root.join("sys/class/power_supply");
+    let nv = root.join("proc/driver/nvidia/gpus");
+    let prof = root.join("sys/firmware/acpi/platform_profile");
+
+    write_file(&pci.join("0000:00:02.0/vendor"), &format!("{vendor}\n"));
+    write_file(&pci.join("0000:00:02.0/device"), "0x46a6\n");
+    write_file(&pci.join("0000:00:02.0/class"), "0x030000\n");
+    write_file(&pci.join("0000:00:02.0/boot_vga"), "1\n");
+    fs::create_dir_all(&ps).unwrap();
+    fs::create_dir_all(&nv).unwrap();
+    if with_battery {
+        write_file(&ps.join("BAT0/type"), "Battery\n");
+        write_file(&ps.join("BAT0/scope"), "System\n");
+    }
+
+    HostProbePaths {
+        pci_devices_dir: pci,
+        power_supply_dir: ps,
+        nvidia_proc_gpus_dir: nv,
+        platform_profile_path: prof,
+    }
+}
+
+fn render_config_auto_switch_false(tmp: &TempDir) -> RenderConfig {
+    let registry = Registry::builder().with::<RenderConfig>().build().unwrap();
+    let mut dirs = ConfigDirs::under(tmp.path());
+    dirs.env.push((
+        "OURO_CONFIG__RENDER__AUTO_SWITCH".to_owned(),
+        "false".to_owned(),
+    ));
+    let opts = OpenOptions::user(ouro_config::app_name!("ouro-gpu"), dirs);
+    let (store, _warnings) = Store::open(&opts, &registry).unwrap();
+    let cfg = (*store.get::<RenderConfig>().unwrap()).clone();
+    assert!(!*cfg.auto_switch());
+    cfg
+}
+
+#[test]
+fn read_decision_file_rejects_non_0600_modes_and_launch_env_recomputes() {
+    let tmp = TempDir::new().unwrap();
+    let paths = laptop_sysfs(&tmp, "low-power", "0");
+    let decision_path = tmp.path().join("ouro/gpu-decision");
+
+    let file = DecisionFile {
+        decision: GpuChoice::Discrete,
+        generation: 9,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::Performance),
+        plan_raw: "performance".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&decision_path, &file).unwrap();
+
+    for bad_mode in [0o644_u32, 0o666_u32] {
+        fs::set_permissions(&decision_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+        let res = read_decision_file(&decision_path);
+        assert!(
+            matches!(res, Err(GpuError::Decision { .. })),
+            "mode {bad_mode:o} must fail with GpuError::Decision, got {res:?}"
+        );
+    }
+
+    // apply_launch_env_with ignores the rejected 0666 file (Discrete gen 9) and recomputes
+    // from sysfs (low-power on battery -> Integrated gen 0).
+    let cfg = RenderConfig::default();
+    let out = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    let env_map: BTreeMap<OsString, OsString> = out.set_env.iter().cloned().collect();
+    assert_eq!(
+        env_map.get(&OsString::from("VK_LOADER_DRIVERS_SELECT")),
+        Some(&OsString::from("intel_icd*"))
+    );
+    assert_eq!(
+        env_map.get(&OsString::from(LAUNCH_MARKER)),
+        Some(&OsString::from("0:VK_LOADER_DRIVERS_SELECT"))
+    );
+}
+
+#[test]
+fn read_decision_file_rejects_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let real_path = tmp.path().join("real/gpu-decision");
+    let file = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 3,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::PowerSaver),
+        plan_raw: "low-power".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&real_path, &file).unwrap();
+
+    let link_dir = tmp.path().join("ouro");
+    fs::create_dir_all(&link_dir).unwrap();
+    fs::set_permissions(&link_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let link_path = link_dir.join("gpu-decision");
+    std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+    let res = read_decision_file(&link_path);
+    assert!(
+        matches!(res, Err(GpuError::Decision { .. })),
+        "symlink decision file must fail with GpuError::Decision, got {res:?}"
+    );
+}
+
+#[test]
+fn read_decision_file_rejects_fifo_without_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("ouro");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let fifo_path = dir.join("gpu-decision");
+
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg("-m")
+        .arg("0600")
+        .arg(&fifo_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed");
+
+    let res = read_decision_file(&fifo_path);
+    assert!(
+        matches!(res, Err(GpuError::Decision { .. })),
+        "FIFO decision file must fail with GpuError::Decision, got {res:?}"
+    );
+}
+
+#[test]
+fn read_decision_file_rejects_oversized_file() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("ouro");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("gpu-decision");
+
+    let mut payload = String::from(
+        "version=1\ndecision=integrated\ngeneration=1\nreason=plan\nplan=power-saver\nunusable=\nplan_raw=",
+    );
+    payload.push_str(&"a".repeat(5000));
+    payload.push('\n');
+    fs::write(&path, payload).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let res = read_decision_file(&path);
+    assert!(
+        matches!(res, Err(GpuError::Decision { .. })),
+        "oversized decision file (>4096 bytes) must fail with GpuError::Decision, got {res:?}"
+    );
+}
+
+#[test]
+fn decision_file_path_rejects_relative_xdg_runtime_dir() {
+    if std::env::var_os("OURO_GPU_REL_XDG_CHILD").is_some() {
+        assert_eq!(
+            decision_file_path(),
+            None,
+            "relative XDG_RUNTIME_DIR must be rejected"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "decision_file_path_rejects_relative_xdg_runtime_dir",
+            "--nocapture",
+        ])
+        .env("OURO_GPU_REL_XDG_CHILD", "1")
+        .env("XDG_RUNTIME_DIR", "relative/runtime/dir")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn apply_launch_env_single_gpu_intel_only_with_decision_file_sets_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let paths = single_gpu_sysfs(&tmp, "0x8086", true);
+    let decision_path = tmp.path().join("ouro/gpu-decision");
+    let file = DecisionFile {
+        decision: GpuChoice::Discrete,
+        generation: 9,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::Performance),
+        plan_raw: "performance".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&decision_path, &file).unwrap();
+
+    let cfg = RenderConfig::default();
+    let out = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    assert!(
+        out.set_env.is_empty(),
+        "Intel-only host must not export VK_LOADER_DRIVERS_SELECT even with DecisionFile: {:?}",
+        out.set_env
+    );
+}
+
+#[test]
+fn apply_launch_env_single_gpu_nvidia_only_with_decision_file_sets_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let paths = single_gpu_sysfs(&tmp, "0x10de", false);
+    let decision_path = tmp.path().join("ouro/gpu-decision");
+    let file = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 9,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::PowerSaver),
+        plan_raw: "low-power".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&decision_path, &file).unwrap();
+
+    let cfg = RenderConfig::default();
+    let out = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    assert!(
+        out.set_env.is_empty(),
+        "NVIDIA-only host must not export VK_LOADER_DRIVERS_SELECT even with DecisionFile: {:?}",
+        out.set_env
+    );
+}
+
+#[test]
+fn apply_launch_env_rtd3_disabled_parity_with_and_without_decision_file() {
+    let tmp = TempDir::new().unwrap();
+    let paths = laptop_sysfs(&tmp, "low-power", "0");
+    write_file(
+        &paths.pci_devices_dir.join("0000:01:00.0/power/control"),
+        "on\n",
+    );
+    write_file(
+        &paths.nvidia_proc_gpus_dir.join("0000:01:00.0/power"),
+        "Runtime D3 status:          Disabled by default\n",
+    );
+    let decision_path = tmp.path().join("ouro/gpu-decision");
+    let cfg = RenderConfig::default();
+
+    let without_file = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    assert!(without_file.set_env.is_empty());
+    assert!(
+        without_file
+            .notes
+            .iter()
+            .any(|n| n.message.contains(RTD3_DISABLED_MESSAGE))
+    );
+
+    let file = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 5,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::PowerSaver),
+        plan_raw: "low-power".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&decision_path, &file).unwrap();
+
+    let with_file = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    assert!(
+        with_file.set_env.is_empty(),
+        "RTD3-disabled host must leave env unfiltered even with DecisionFile: {:?}",
+        with_file.set_env
+    );
+    assert!(
+        with_file
+            .notes
+            .iter()
+            .any(|n| n.message.contains(RTD3_DISABLED_MESSAGE))
+    );
+}
+
+#[test]
+fn apply_launch_env_auto_switch_false_parity_with_and_without_decision_file() {
+    let tmp = TempDir::new().unwrap();
+    let paths = laptop_sysfs(&tmp, "low-power", "0");
+    let decision_path = tmp.path().join("ouro/gpu-decision");
+    let cfg = render_config_auto_switch_false(&tmp);
+
+    let without_file = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    assert!(without_file.set_env.is_empty());
+
+    let file = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 5,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::PowerSaver),
+        plan_raw: "low-power".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&decision_path, &file).unwrap();
+
+    let with_file = apply_launch_env_with(&paths, &decision_path, &cfg, |_| None).unwrap();
+    assert!(
+        with_file.set_env.is_empty(),
+        "auto_switch=false must leave env unfiltered even with DecisionFile: {:?}",
+        with_file.set_env
+    );
 }

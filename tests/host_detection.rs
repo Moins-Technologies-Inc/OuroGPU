@@ -332,3 +332,66 @@ fn detect_host_uses_plan_source_has_system_battery() {
     assert!(!host_no.has_system_battery);
     assert!(!host_no.is_switchable(true));
 }
+
+#[test]
+fn detect_host_sysfs_only_emits_no_vulkan_loader_output_under_vk_loader_debug() {
+    if std::env::var_os("OURO_GPU_VK_PROBE_CHILD").is_some() {
+        let tmp = TempDir::new().unwrap();
+        let paths = probe_paths(&tmp);
+        add_pci_gpu(
+            &paths.pci_devices_dir,
+            "0000:00:02.0",
+            "0x8086",
+            "0x46a6",
+            "0x030000",
+            "1",
+            None,
+        );
+        add_pci_gpu(
+            &paths.pci_devices_dir,
+            "0000:01:00.0",
+            "0x10de",
+            "0x1fb6",
+            "0x030200",
+            "0",
+            Some("auto"),
+        );
+        write_file(
+            &paths.nvidia_proc_gpus_dir.join("0000:01:00.0/power"),
+            "Runtime D3 status:          Enabled\n",
+        );
+        add_power_supply(
+            &paths.power_supply_dir,
+            "BAT0",
+            "Battery",
+            Some("System"),
+            None,
+        );
+        let host = detect_host_sysfs_only(&paths).unwrap();
+        assert!(host.is_switchable(true));
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "detect_host_sysfs_only_emits_no_vulkan_loader_output_under_vk_loader_debug",
+            "--nocapture",
+        ])
+        .env("OURO_GPU_VK_PROBE_CHILD", "1")
+        .env("VK_LOADER_DEBUG", "all")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "detect_host_sysfs_only must not trigger Vulkan loader output under VK_LOADER_DEBUG=all, got stderr: {stderr}"
+    );
+}

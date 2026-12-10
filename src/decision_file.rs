@@ -3,17 +3,22 @@
 use crate::error::GpuError;
 use crate::types::{DecisionReason, GpuChoice, parse_power_plan, power_plan_as_str};
 use ouro_config::fs::{
-    Dir, Durability, Expect, ModeSpec, OwnerSpec, RealFs, WriteOpts, atomic_replace,
+    Dir, Durability, Expect, FsError, FsOps, Mode, ModeSpec, OFlags, OwnerSpec, RealFs,
+    ResolveFlags, WriteOpts, atomic_replace,
 };
 use ouro_system::power::PowerPlan;
 use std::collections::BTreeSet;
-use std::ffi::CString;
-use std::fs;
+use std::ffi::{CString, OsStr};
 use std::io::ErrorKind;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const FORMAT_VERSION: u32 = 1;
 const DECISION_FILE_NAME: &str = "gpu-decision";
+const MAX_DECISION_FILE_BYTES: u64 = 4096;
+const S_IFMT: u32 = 0o170_000;
+const S_IFREG: u32 = 0o100_000;
 
 /// Persisted snapshot written to `$XDG_RUNTIME_DIR/ouro/gpu-decision` (mode `0600`).
 ///
@@ -53,15 +58,26 @@ pub struct DecisionFile {
 }
 
 impl DecisionFile {
-    /// Return the mirrored `unusable` set iff `(plan, plan_raw)` matches the reading stored
-    /// in this file; otherwise return an empty set (`R77-2`).
+    /// Return the mirrored `unusable` set when the active plan reading still corresponds to
+    /// this file (`R77-2`):
+    /// - When `self.plan` is `Some(_)`, keep `unusable` if `plan == self.plan` (including raw
+    ///   synonyms) or `plan.is_none()` (transient unknown/custom plan).
+    /// - When `self.plan` is `None`, keep `unusable` only if `plan.is_none()` and
+    ///   `plan_raw == self.plan_raw`.
+    ///
+    /// Otherwise return an empty set.
     #[must_use]
     pub fn adopt_unusable_for_plan(
         &self,
         plan: Option<PowerPlan>,
         plan_raw: &str,
     ) -> BTreeSet<GpuChoice> {
-        if self.plan == plan && self.plan_raw == plan_raw {
+        let keep = if self.plan.is_some() {
+            plan == self.plan || plan.is_none()
+        } else {
+            plan.is_none() && plan_raw == self.plan_raw
+        };
+        if keep {
             self.unusable.clone()
         } else {
             BTreeSet::new()
@@ -171,12 +187,22 @@ impl DecisionFile {
     }
 }
 
+pub(crate) fn decision_file_path_from_runtime_dir(runtime_dir: Option<&OsStr>) -> Option<PathBuf> {
+    let base = runtime_dir.filter(|v| !v.is_empty())?;
+    let base_path = Path::new(base);
+    if !base_path.is_absolute() {
+        return None;
+    }
+    Some(base_path.join("ouro").join(DECISION_FILE_NAME))
+}
+
 /// Default runtime decision file path (`$XDG_RUNTIME_DIR/ouro/gpu-decision`).
+///
+/// Returns `None` when `XDG_RUNTIME_DIR` is unset, empty, or not an absolute path.
 #[must_use]
 pub fn decision_file_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(|base| PathBuf::from(base).join("ouro").join(DECISION_FILE_NAME))
+    let val = std::env::var_os("XDG_RUNTIME_DIR");
+    decision_file_path_from_runtime_dir(val.as_deref())
 }
 
 /// Atomically write [`DecisionFile`] with mode `0600` using `ouro_config::fs` (`R2`).
@@ -211,14 +237,76 @@ pub fn write_decision_file(path: &Path, file: &DecisionFile) -> Result<(), GpuEr
 
 /// Read and parse a [`DecisionFile`] without threads or D-Bus.
 ///
-/// Returns `Ok(None)` when the file does not exist; returns `Err(GpuError::Decision { .. })`
-/// if the file is unreadable or corrupt (callers fall back to recomputing locally).
+/// Opens parent and leaf via `ouro_config::fs` (`O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`,
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`), verifies parent
+/// ownership/permissions (`st_uid == geteuid()`, `(st_mode & 0o022) == 0`), verifies the leaf
+/// is a regular file owned by `geteuid()` with exact mode `0600`, and caps reads at 4096 bytes.
+///
+/// Returns `Ok(None)` when the file or its parent directory does not exist; returns
+/// `Err(GpuError::Decision { .. })` on trust/mode/type/size/format failures so callers fall back
+/// to recomputing locally.
 pub fn read_decision_file(path: &Path) -> Result<Option<DecisionFile>, GpuError> {
-    let text = match fs::read_to_string(path) {
-        Ok(content) => content,
+    let parent = path
+        .parent()
+        .ok_or_else(|| GpuError::decision_format("decision file path has no parent directory"))?;
+    let name_os = path
+        .file_name()
+        .ok_or_else(|| GpuError::decision_format("decision file path has no file name"))?;
+    let name = CString::new(name_os.as_bytes()).map_err(|err| {
+        GpuError::decision_format(format!("decision file name contains NUL byte: {err}"))
+    })?;
+
+    let dir = match Dir::open_user(&RealFs, parent) {
+        Ok(dir) => dir,
+        Err(FsError::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(GpuError::decision_fs(err)),
+    };
+
+    let euid = RealFs.geteuid();
+    let parent_stat = RealFs.fstat(dir.as_fd()).map_err(GpuError::decision_io)?;
+    if parent_stat.st_uid != euid || (parent_stat.st_mode & 0o022) != 0 {
+        return Err(GpuError::decision_format(format!(
+            "untrusted decision file parent directory (uid={}, mode={:o})",
+            parent_stat.st_uid,
+            parent_stat.st_mode & 0o7777
+        )));
+    }
+
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    let fd = match RealFs.openat2(dir.as_fd(), &name, flags, Mode::empty(), resolve) {
+        Ok(fd) => fd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(GpuError::decision_io(err)),
     };
+
+    let leaf_stat = RealFs.fstat(fd.as_fd()).map_err(GpuError::decision_io)?;
+    if (leaf_stat.st_mode & S_IFMT) != S_IFREG {
+        return Err(GpuError::decision_format(
+            "decision file is not a regular file",
+        ));
+    }
+    if leaf_stat.st_uid != euid {
+        return Err(GpuError::decision_format(format!(
+            "decision file owner uid {} does not match euid {euid}",
+            leaf_stat.st_uid
+        )));
+    }
+    if (leaf_stat.st_mode & 0o7777) != 0o600 {
+        return Err(GpuError::decision_format(format!(
+            "decision file mode {:o} is not 0600",
+            leaf_stat.st_mode & 0o7777
+        )));
+    }
+
+    let mut buf = Vec::new();
+    RealFs
+        .read_to_end(fd.as_fd(), &mut buf, MAX_DECISION_FILE_BYTES)
+        .map_err(GpuError::decision_io)?;
+    let text = String::from_utf8(buf).map_err(|err| {
+        GpuError::decision_format(format!("decision file is not valid UTF-8: {err}"))
+    })?;
 
     DecisionFile::decode(&text).map(Some)
 }
