@@ -10,7 +10,7 @@ use crate::handoff::handoff_path;
 use crate::launch_env::build_launch_env;
 use crate::metrics::{GpuCounters, GpuMetricsSnapshot};
 use crate::types::{Decision, DecisionReason, GpuChoice, IntegratedVendor, ProcessState};
-use ouro_ipc::{Bus, CallOpts, Event, IpcError, Match, SubOpts, Subscription};
+use ouro_ipc::{Bus, CallOpts, Event, IpcError, Match, SubOpts, Subscription, Target};
 use ouro_render::config::{RenderConfig, SwitchVisiblePolicy};
 use ouro_runtime::RelaunchError;
 use std::collections::{BTreeSet, HashMap};
@@ -18,6 +18,13 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const DBUS_TARGET: Target<'static> = Target {
+    dest: "org.freedesktop.DBus",
+    path: "/org/freedesktop/DBus",
+    iface: "org.freedesktop.DBus",
+    what: "gpu",
+};
 
 /// Configuration for creating a [`GpuClient`].
 #[derive(Clone, Debug)]
@@ -38,8 +45,6 @@ pub struct GpuClientConfig {
     pub render_config: RenderConfig,
     /// Runtime directory (`$XDG_RUNTIME_DIR`) for `$XDG_RUNTIME_DIR/ouro/<app>.handoff`.
     pub runtime_dir: PathBuf,
-    /// Path to `$XDG_RUNTIME_DIR/ouro/gpu-decision`.
-    pub decision_file_path: PathBuf,
 }
 
 /// Pending relaunch request returned by [`GpuClient::pending_relaunch`].
@@ -114,6 +119,7 @@ impl GpuClient {
         let name_sub = bus.watch_name(GPU_BUS_NAME)?;
         let signal_sub = bus.subscribe(
             Match::signal()
+                .sender(GPU_BUS_NAME)
                 .path(GPU1_PATH)
                 .interface(GPU1_IFACE)
                 .member("DecisionChanged"),
@@ -134,6 +140,10 @@ impl GpuClient {
         }
 
         let current_gpu = config.current_gpu;
+        let mut reconciled_generations = BTreeSet::new();
+        if !config.started_from_sysfs {
+            reconciled_generations.insert(config.start_generation);
+        }
         let mut client = Self {
             bus,
             config,
@@ -146,7 +156,7 @@ impl GpuClient {
             pending_target: None,
             deferred_since: None,
             deferred_reported: false,
-            reconciled_generations: BTreeSet::new(),
+            reconciled_generations,
             relaunch_failures: HashMap::new(),
             resend_attempts: 0,
             warned_timeout: false,
@@ -305,6 +315,7 @@ impl GpuClient {
     pub fn poll_events(&mut self, _now: Instant) {
         let mut need_reread = false;
         let mut new_owner_appeared = false;
+        let mut saw_reconnect_or_resync = false;
 
         let name_events: Vec<Event> = self.name_sub.try_iter().collect();
         for ev in name_events {
@@ -323,21 +334,9 @@ impl GpuClient {
                 }
                 Event::Reconnected | Event::Resync { .. } => {
                     need_reread = true;
+                    saw_reconnect_or_resync = true;
                 }
                 _ => {}
-            }
-        }
-
-        if new_owner_appeared {
-            self.resend_attempts = self.resend_attempts.saturating_add(1);
-            let (gpu, state, detail) = self.latest_report.clone();
-            // R77-2 / E15: attempt exactly once per owner change; never retry on a timer.
-            if let Err(err) = self.call_report(gpu, state, &detail) {
-                tracing::debug!(
-                    app = %self.config.app_name,
-                    error = %err,
-                    "handover Report re-send did not complete; not retrying on timer (E15)"
-                );
             }
         }
 
@@ -361,8 +360,39 @@ impl GpuClient {
                 },
                 Event::Reconnected | Event::Resync { .. } => {
                     need_reread = true;
+                    saw_reconnect_or_resync = true;
                 }
                 _ => {}
+            }
+        }
+
+        if saw_reconnect_or_resync && !new_owner_appeared {
+            match self.bus.call::<(&str,), String>(
+                &DBUS_TARGET,
+                "GetNameOwner",
+                &(GPU_BUS_NAME,),
+                CallOpts::DEFAULT,
+            ) {
+                Ok(unique) if !unique.is_empty() => {
+                    self.last_owner = Some(unique);
+                    new_owner_appeared = true;
+                }
+                _ => {
+                    self.last_owner = None;
+                }
+            }
+        }
+
+        if new_owner_appeared {
+            self.resend_attempts = self.resend_attempts.saturating_add(1);
+            let (gpu, state, detail) = self.latest_report.clone();
+            // R77-2 / E15: attempt exactly once per owner change; never retry on a timer.
+            if let Err(err) = self.call_report(gpu, state, &detail) {
+                tracing::debug!(
+                    app = %self.config.app_name,
+                    error = %err,
+                    "handover Report re-send did not complete; not retrying on timer (E15)"
+                );
             }
         }
 

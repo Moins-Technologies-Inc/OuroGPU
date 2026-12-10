@@ -53,7 +53,6 @@ fn idle_service_and_client_have_near_zero_wakeups_and_no_second_runtime() {
             integrated_vendor: None,
             render_config: switchable_render_config(1500, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path,
         },
     )
     .expect("create client");

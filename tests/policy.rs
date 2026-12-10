@@ -432,3 +432,28 @@ fn handover_under_plan_none_and_raw_synonyms_preserves_decision_and_unusable_f3(
         "raw synonym for same PowerPlan must preserve unusable on handover"
     );
 }
+
+#[test]
+fn adopt_decision_file_increments_generation_when_gpu_flips() {
+    let file = DecisionFile {
+        decision: GpuChoice::Discrete,
+        generation: 3,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::Performance),
+        plan_raw: "performance".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    let mut policy = Policy::new(
+        RenderConfig::default(),
+        true,
+        false,
+        Some(reading(Some(PowerPlan::PowerSaver), "low-power")),
+    );
+    policy.adopt_decision_file(&file);
+    assert_eq!(policy.current().gpu, GpuChoice::Integrated);
+    assert_eq!(
+        policy.current().generation,
+        4,
+        "flipping GPU relative to file.decision must increment generation by 1"
+    );
+}

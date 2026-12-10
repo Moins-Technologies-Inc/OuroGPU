@@ -37,7 +37,6 @@ fn failure_matrix_1_service_absent_no_auto_start() {
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path.clone(),
         },
     )
     .expect("create client");
@@ -86,7 +85,6 @@ fn failure_matrix_1_service_absent_no_auto_start() {
 fn failure_matrix_2_timeout_keeps_current_gpu() {
     let test_bus = TestBus::session_like().expect("start TestBus");
     let dir = tempfile::tempdir().expect("tempdir");
-    let decision_path = dir.path().join("ouro/gpu-decision");
 
     let script = MockScript::new()
         .on("GetAll", MockStep::NeverReply)
@@ -106,7 +104,6 @@ fn failure_matrix_2_timeout_keeps_current_gpu() {
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path,
         },
     )
     .expect("create client");
@@ -126,7 +123,6 @@ fn failure_matrix_2_timeout_keeps_current_gpu() {
 fn failure_matrix_3_malformed_reply_ignored() {
     let test_bus = TestBus::session_like().expect("start TestBus");
     let dir = tempfile::tempdir().expect("tempdir");
-    let decision_path = dir.path().join("ouro/gpu-decision");
 
     let mut bad_props: HashMap<String, OwnedVariant> = HashMap::new();
     bad_props.insert(
@@ -162,7 +158,6 @@ fn failure_matrix_3_malformed_reply_ignored() {
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path,
         },
     )
     .expect("create client");
@@ -178,7 +173,6 @@ fn failure_matrix_3_malformed_reply_ignored() {
 fn failure_matrix_4_permission_denied_no_retry_loop() {
     let test_bus = TestBus::session_like().expect("start TestBus");
     let dir = tempfile::tempdir().expect("tempdir");
-    let decision_path = dir.path().join("ouro/gpu-decision");
 
     let script = MockScript::new().on(
         "Report",
@@ -202,7 +196,6 @@ fn failure_matrix_4_permission_denied_no_retry_loop() {
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path,
         },
     )
     .expect("create client");
@@ -237,7 +230,6 @@ fn failure_matrix_5_owner_killed_mid_call_recovers() {
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path.clone(),
         },
     )
     .expect("create client");
@@ -367,9 +359,10 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
         Some(PlanSourceKind::PlatformProfile),
         true,
     );
-    let owner_bus = connect_test_bus(&test_bus.address, 1500);
+    let shared_bus = connect_test_bus(&test_bus.address, 1500);
+    let owner_unique = shared_bus.unique_name().expect("shared bus unique name");
     let service = GpuService::start(
-        owner_bus,
+        shared_bus.clone(),
         Arc::new(plan_src),
         rx,
         GpuServiceConfig {
@@ -386,10 +379,8 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
     .expect("start owner");
     assert!(wait_until(Duration::from_secs(2), || service.is_owner()));
 
-    let client_bus = connect_test_bus(&test_bus.address, 1500);
-    let client_unique = client_bus.unique_name().expect("client unique");
     let mut client = GpuClient::new(
-        client_bus,
+        shared_bus,
         GpuClientConfig {
             app_name: "client-reconnect".to_owned(),
             current_gpu: GpuChoice::Discrete,
@@ -399,26 +390,125 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
-            decision_file_path: decision_path,
+        },
+    )
+    .expect("create client");
+    client
+        .send_report(GpuChoice::Discrete, ProcessState::Ready, "")
+        .expect("initial report");
+
+    // Drop the shared owner+client bus connection mid-run -> ownership is lost immediately, then
+    // on-demand reconnect re-serves Gpu1, re-acquires tech.moins.Ouro.Gpu, and re-populates
+    // Processes without scheduling a spurious relaunch.
+    test_bus
+        .drop_connection(&owner_unique)
+        .expect("drop shared owner connection");
+    assert!(wait_until(Duration::from_secs(2), || !service.is_owner()));
+
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            drop(client.read_remote_decision());
+            client.poll_events(Instant::now());
+            service.is_owner()
+                && client
+                    .last_decision()
+                    .is_some_and(|d| d.gpu == GpuChoice::Discrete)
+        }),
+        "owner must recover ownership and serve Gpu1 after bus reconnect"
+    );
+    let snap = client
+        .read_remote_snapshot()
+        .expect("Gpu1 properties must be served after reconnect");
+    assert_eq!(snap.decision.gpu, GpuChoice::Discrete);
+    assert!(
+        !snap.processes.is_empty(),
+        "Gpu1.Processes must be served after reconnect"
+    );
+    // Decision did not change -> no spurious relaunch!
+    assert!(client.pending_relaunch(true, Instant::now()).is_none());
+
+    service.stop();
+}
+
+/// F2: spoofed DecisionChanged from a non-owner session-bus peer must be ignored.
+#[test]
+fn spoofed_decision_changed_from_non_owner_is_ignored() {
+    let test_bus = TestBus::session_like().expect("start TestBus");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let decision_path = dir.path().join("ouro/gpu-decision");
+
+    let (plan_src, rx) = FakePlanSource::new(
+        Some(PowerPlan::Performance),
+        "performance",
+        Some(PlanSourceKind::PlatformProfile),
+        true,
+    );
+    let service = GpuService::start(
+        connect_test_bus(&test_bus.address, 1500),
+        Arc::new(plan_src.clone()),
+        rx,
+        GpuServiceConfig {
+            app_name: "legit-owner".to_owned(),
+            render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
+            switchable: true,
+            initial_on_ac: false,
+            decision_file_path: decision_path.clone(),
+            expected_uid: None,
+            self_gpu: GpuChoice::Discrete,
+            self_state: ProcessState::Ready,
+        },
+    )
+    .expect("start legit owner");
+    assert!(wait_until(Duration::from_secs(2), || service.is_owner()));
+
+    let mut client = GpuClient::new(
+        connect_test_bus(&test_bus.address, 1500),
+        GpuClientConfig {
+            app_name: "victim-client".to_owned(),
+            current_gpu: GpuChoice::Discrete,
+            start_generation: 0,
+            started_from_sysfs: false,
+            pinned: false,
+            integrated_vendor: None,
+            render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
+            runtime_dir: dir.path().to_path_buf(),
         },
     )
     .expect("create client");
 
-    // Drop client's bus connection mid-run -> next call triggers ouro-ipc's on-demand reconnect
-    // (zero idle wakeups), re-establishes subscriptions, and re-reads Decision cleanly.
-    test_bus
-        .drop_connection(&client_unique)
-        .expect("drop client connection");
+    // Non-owner peer emits a spoofed DecisionChanged("integrated", 99, "plan").
+    let spoofer_bus = connect_test_bus(&test_bus.address, 1500);
+    spoofer_bus
+        .with(ouro_ipc::CallOpts::DEFAULT, |conn| async move {
+            let msg = zbus::message::Message::signal(GPU1_PATH, GPU1_IFACE, "DecisionChanged")
+                .build(&("integrated", 99u64, "plan"))?;
+            conn.send(&msg).await?;
+            Ok(())
+        })
+        .expect("emit spoofed signal");
 
-    assert!(wait_until(Duration::from_secs(3), || {
-        drop(client.read_remote_decision());
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(20));
+        client.poll_events(Instant::now());
+    }
+    assert!(
+        client.last_decision().is_none(),
+        "spoofed DecisionChanged must be ignored, got {:?}",
+        client.last_decision()
+    );
+    assert!(
+        client.pending_relaunch(true, Instant::now()).is_none(),
+        "spoofed DecisionChanged must never schedule a relaunch"
+    );
+
+    // Legitimate owner signal is still delivered.
+    plan_src.set_plan(Some(PowerPlan::PowerSaver), "low-power");
+    assert!(wait_until(Duration::from_secs(2), || {
         client.poll_events(Instant::now());
         client
             .last_decision()
-            .is_some_and(|d| d.gpu == GpuChoice::Discrete)
+            .is_some_and(|d| d.gpu == GpuChoice::Integrated && d.generation == 1)
     }));
-    // Decision did not change -> no spurious relaunch!
-    assert!(client.pending_relaunch(true, Instant::now()).is_none());
 
     service.stop();
 }

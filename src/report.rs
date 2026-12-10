@@ -134,6 +134,29 @@ impl ProcessTable {
         }
     }
 
+    /// Insert or update a process entry without marking `Failed` as counted yet (used while
+    /// queued before ownership activation so handover-window `Report(Failed)` calls are replayed).
+    pub(crate) fn upsert_without_counting(&mut self, unique_name: String, record: ProcessRecord) {
+        self.entries.insert(unique_name, record);
+    }
+
+    /// Mark `(unique_name, generation)` as having its `Failed` report counted.
+    ///
+    /// Returns `true` if it had not been counted yet for `generation`.
+    pub(crate) fn mark_failure_counted(&mut self, unique_name: &str, generation: u64) -> bool {
+        self.failed_counted
+            .insert((unique_name.to_owned(), generation))
+    }
+
+    /// Return all tracked `(unique_name, gpu)` entries currently in [`ProcessState::Failed`].
+    pub(crate) fn failed_entries(&self) -> Vec<(String, GpuChoice)> {
+        self.entries
+            .iter()
+            .filter(|(_, rec)| rec.state == ProcessState::Failed)
+            .map(|(name, rec)| (name.clone(), rec.gpu))
+            .collect()
+    }
+
     /// Prune a disconnected bus peer (`NameOwnerChanged` with empty `new_owner`).
     pub(crate) fn remove(&mut self, unique_name: &str) -> bool {
         self.failed_counted.retain(|(name, _)| name != unique_name);

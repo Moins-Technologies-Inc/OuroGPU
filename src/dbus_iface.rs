@@ -274,21 +274,23 @@ impl Gpu1Iface {
                 st.counters.inc_pinned();
             }
 
-            let current_gen = st.policy.current().generation;
-            let count_failure = st.processes.upsert(
-                peer.unique_name.clone(),
-                ProcessRecord {
-                    pid,
-                    app: app.clone(),
-                    gpu: req.gpu,
-                    state: req.state,
-                },
-                current_gen,
-            );
+            let record = ProcessRecord {
+                pid,
+                app: app.clone(),
+                gpu: req.gpu,
+                state: req.state,
+            };
 
             if !st.publishing.load(Ordering::Acquire) {
+                st.processes
+                    .upsert_without_counting(peer.unique_name.clone(), record);
                 return Ok(());
             }
+
+            let current_gen = st.policy.current().generation;
+            let count_failure = st
+                .processes
+                .upsert(peer.unique_name.clone(), record, current_gen);
 
             if count_failure {
                 match st.policy.report_process_state(req.gpu, req.state, now) {
