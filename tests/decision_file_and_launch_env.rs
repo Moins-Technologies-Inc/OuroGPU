@@ -650,3 +650,44 @@ fn apply_launch_env_auto_switch_false_parity_with_and_without_decision_file() {
         with_file.set_env
     );
 }
+
+#[test]
+fn decision_file_io_rejects_async_worker() {
+    let ex = ouro_test::exec();
+    let tmp = TempDir::new().unwrap();
+    let decision_path = tmp.path().join("ouro/gpu-decision");
+    let file = DecisionFile {
+        decision: GpuChoice::Integrated,
+        generation: 1,
+        reason: DecisionReason::Plan,
+        plan: Some(PowerPlan::PowerSaver),
+        plan_raw: "low-power".to_owned(),
+        unusable: BTreeSet::new(),
+    };
+    write_decision_file(&decision_path, &file).expect("sync write off async worker succeeds");
+
+    let write_path = decision_path.clone();
+    let write_file = file.clone();
+    let write_res = ex
+        .run(
+            async move { write_decision_file(&write_path, &write_file) },
+            std::time::Duration::from_secs(2),
+        )
+        .expect("run write task");
+    assert!(
+        write_res.is_err(),
+        "write_decision_file must reject calls on ouro-async (R21), got {write_res:?}"
+    );
+
+    let read_path = decision_path.clone();
+    let read_res = ex
+        .run(
+            async move { read_decision_file(&read_path) },
+            std::time::Duration::from_secs(2),
+        )
+        .expect("run read task");
+    assert!(
+        read_res.is_err(),
+        "read_decision_file must reject calls on ouro-async (R21), got {read_res:?}"
+    );
+}

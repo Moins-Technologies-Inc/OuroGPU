@@ -3,6 +3,8 @@
 use core::fmt;
 use ouro_config::ConfigError;
 use ouro_config::fs::FsError;
+use ouro_ipc::IpcError;
+use ouro_runtime::RelaunchError;
 use ouro_runtime::error::Trace;
 use ouro_system::SystemError;
 use std::error::Error;
@@ -148,6 +150,58 @@ impl Error for SystemCause {
     }
 }
 
+/// Opaque error payload for session D-Bus (`ouro-ipc`) failures (`CORE-002`, E227).
+#[derive(Debug)]
+pub struct IpcCause {
+    inner: Box<IpcError>,
+}
+
+impl IpcCause {
+    pub(crate) fn new(inner: IpcError) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+}
+
+impl fmt::Display for IpcCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+impl Error for IpcCause {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.inner.as_ref())
+    }
+}
+
+/// Opaque error payload for self-relaunch (`ouro_runtime::relaunch`) failures (`CORE-002`, E227).
+#[derive(Debug)]
+pub struct RelaunchCause {
+    inner: Box<RelaunchError>,
+}
+
+impl RelaunchCause {
+    pub(crate) fn new(inner: RelaunchError) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+}
+
+impl fmt::Display for RelaunchCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+impl Error for RelaunchCause {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.inner.as_ref())
+    }
+}
+
 /// Typed error returned by fallible `ouro-gpu` operations (`CORE-002`, E227).
 ///
 /// ```
@@ -196,6 +250,24 @@ pub enum GpuError {
         /// Underlying system error payload.
         #[source]
         source: SystemCause,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Session D-Bus (`ouro-ipc`) call, subscription, or export failed.
+    #[error("D-Bus error: {source}")]
+    Bus {
+        /// Underlying IPC error payload.
+        #[source]
+        source: IpcCause,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Self-relaunch (`ouro_runtime::relaunch`) failed.
+    #[error("relaunch failed: {source}")]
+    Relaunch {
+        /// Underlying relaunch error payload.
+        #[source]
+        source: RelaunchCause,
         /// Creation-site trace.
         trace: Trace,
     },
@@ -265,6 +337,8 @@ impl GpuError {
             | Self::Config { trace, .. }
             | Self::Sysfs { trace, .. }
             | Self::System { trace, .. }
+            | Self::Bus { trace, .. }
+            | Self::Relaunch { trace, .. }
             | Self::InvalidArgument { trace, .. } => trace,
         }
     }
@@ -283,6 +357,24 @@ impl From<SystemError> for GpuError {
     fn from(err: SystemError) -> Self {
         Self::System {
             source: SystemCause::new(err),
+            trace: Trace::capture(),
+        }
+    }
+}
+
+impl From<IpcError> for GpuError {
+    fn from(err: IpcError) -> Self {
+        Self::Bus {
+            source: IpcCause::new(err),
+            trace: Trace::capture(),
+        }
+    }
+}
+
+impl From<RelaunchError> for GpuError {
+    fn from(err: RelaunchError) -> Self {
+        Self::Relaunch {
+            source: RelaunchCause::new(err),
             trace: Trace::capture(),
         }
     }

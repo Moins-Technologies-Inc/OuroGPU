@@ -287,6 +287,7 @@ where
         );
         (gpu, 0, "sysfs")
     };
+    let _span = ouro_runtime::perf_span!("gpu.launch_env", source = source_label).entered();
 
     let set_env = build_launch_env(gpu, generation, host.integrated_vendor, config, false);
     notes.push(HookNote::info(

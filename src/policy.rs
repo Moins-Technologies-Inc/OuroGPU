@@ -161,11 +161,19 @@ impl Policy {
         self.warned_unknown_raw.len()
     }
 
+    /// Pending debounce deadline, if a switch is currently deferred inside the debounce window.
+    #[must_use]
+    pub(crate) const fn pending_deadline(&self) -> Option<Instant> {
+        self.pending_deadline
+    }
+
     /// Adopt `Unusable` and `Generation` from a persisted [`DecisionFile`] after owner handover
     /// (`R77-2`).
     ///
     /// `Unusable` is adopted only while the active plan reading (`Plan`, `PlanRaw`) matches the
-    /// file; if the plan has changed, `Unusable` is cleared.
+    /// file; if the plan has changed, `Unusable` is cleared. When the computed GPU differs from
+    /// `file.decision`, `generation` is incremented by 1 so clients do not treat the new decision
+    /// as already reconciled.
     pub fn adopt_decision_file(&mut self, file: &DecisionFile) {
         let current_plan = self.plan.as_ref().and_then(|r| r.plan);
         let current_raw = self.plan.as_ref().map(|r| r.raw.as_ref()).unwrap_or("");
@@ -175,7 +183,15 @@ impl Policy {
             self.last_known_plan = file.plan;
         }
         self.unusable = adopted;
-        self.current.generation = self.current.generation.max(file.generation);
+        self.current.unusable = self.unusable.clone();
+
+        let base_gen = self.current.generation.max(file.generation);
+        // Preserve any active debounce window rather than bypassing it on handover.
+        if self.pending_deadline.is_some() {
+            self.current.generation = base_gen;
+            return;
+        }
+
         let (gpu, reason) = compute_target(
             &self.config,
             self.switchable,
@@ -184,9 +200,13 @@ impl Policy {
             file.decision,
             &self.unusable,
         );
+        self.current.generation = if gpu != file.decision {
+            base_gen.saturating_add(1)
+        } else {
+            base_gen
+        };
         self.current.gpu = gpu;
         self.current.reason = reason;
-        self.current.unusable = self.unusable.clone();
     }
 
     /// Handle a new [`PlanReading`] from `CORE-012e` (`R18`, `R77-2`).
@@ -285,6 +305,12 @@ impl Policy {
             self.current.gpu,
             &self.unusable,
         );
+        let _span = ouro_runtime::perf_span!(
+            "gpu.decide",
+            plan = %self.current.plan_raw,
+            reason = target_reason.as_str()
+        )
+        .entered();
 
         if target_gpu == self.current.gpu && target_reason == self.current.reason {
             self.pending_deadline = None;
