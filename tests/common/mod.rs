@@ -5,6 +5,7 @@ use ouro_ipc::{Bus, BusKind, IpcConfig};
 use ouro_render::config::{RenderConfig, SwitchVisiblePolicy};
 use ouro_system::power::{PlanReading, PlanSource, PlanSourceKind, PowerEvent, PowerPlan};
 use ouro_system::{AbsentReason, SystemError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -71,19 +72,94 @@ impl FakePlanSource {
     }
 
     pub fn emit_resume(&self, new_plan: Option<PowerPlan>, raw: &str) {
-        {
-            let mut guard = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let src = guard.source.unwrap_or(PlanSourceKind::PlatformProfile);
-            guard.reading = Some(PlanReading {
-                plan: new_plan,
-                raw: raw.into(),
-                source: src,
+        self.set_reading_silently(new_plan, raw);
+        drop(self.tx.send(PowerEvent::PrepareForSleep(false)));
+    }
+
+    pub fn set_reading_silently(&self, new_plan: Option<PowerPlan>, raw: &str) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let src = guard.source.unwrap_or(PlanSourceKind::PlatformProfile);
+        guard.reading = Some(PlanReading {
+            plan: new_plan,
+            raw: raw.into(),
+            source: src,
+        });
+    }
+}
+
+/// `PlanSource` test double that performs a real synchronous `ouro_ipc::Bus::name_has_owner`
+/// call inside `current()`, mirroring production `PowerBackend::current()` (R10).
+#[derive(Clone)]
+pub struct BusUsingPlanSource {
+    inner: FakePlanSource,
+    bus: Bus,
+    reentrant_errors: Arc<AtomicUsize>,
+    async_worker_calls: Arc<AtomicUsize>,
+}
+
+impl BusUsingPlanSource {
+    pub fn new(
+        bus: Bus,
+        initial_plan: Option<PowerPlan>,
+        raw: &str,
+        source: Option<PlanSourceKind>,
+        has_battery: bool,
+    ) -> (Self, mpsc::UnboundedReceiver<PowerEvent>) {
+        let (inner, rx) = FakePlanSource::new(initial_plan, raw, source, has_battery);
+        (
+            Self {
+                inner,
+                bus,
+                reentrant_errors: Arc::new(AtomicUsize::new(0)),
+                async_worker_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            rx,
+        )
+    }
+
+    pub fn set_reading_silently(&self, new_plan: Option<PowerPlan>, raw: &str) {
+        self.inner.set_reading_silently(new_plan, raw);
+    }
+
+    pub fn emit_resume(&self, new_plan: Option<PowerPlan>, raw: &str) {
+        self.inner.emit_resume(new_plan, raw);
+    }
+
+    pub fn reentrant_errors(&self) -> usize {
+        self.reentrant_errors.load(Ordering::Acquire)
+    }
+
+    pub fn async_worker_calls(&self) -> usize {
+        self.async_worker_calls.load(Ordering::Acquire)
+    }
+}
+
+impl PlanSource for BusUsingPlanSource {
+    fn current(&self) -> Result<PlanReading, SystemError> {
+        if ouro_runtime::on_async_worker() {
+            self.async_worker_calls.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Err(err) = self.bus.name_has_owner("org.freedesktop.DBus") {
+            if matches!(err, ouro_ipc::IpcError::Reentrant { .. }) {
+                self.reentrant_errors.fetch_add(1, Ordering::AcqRel);
+            }
+            return Err(SystemError::Absent {
+                what: "bus_using_plan_source",
+                reason: AbsentReason::NoDevice,
             });
         }
-        drop(self.tx.send(PowerEvent::PrepareForSleep(false)));
+        self.inner.current()
+    }
+
+    fn active_source(&self) -> Option<PlanSourceKind> {
+        self.inner.active_source()
+    }
+
+    fn has_system_battery(&self) -> Result<bool, SystemError> {
+        self.inner.has_system_battery()
     }
 }
 

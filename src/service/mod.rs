@@ -3,7 +3,11 @@
 
 mod owner_loop;
 
-use crate::dbus_iface::{GPU_BUS_NAME, GPU1_PATH, GPU1_VERSION, Gpu1Iface, OwnerSharedState};
+use crate::dbus_iface::{
+    GPU_BUS_NAME, GPU1_PATH, GPU1_VERSION, Gpu1Iface, OwnerSharedState, PersistRequest,
+    persist_decision_file_blocking,
+};
+use crate::decision_file::read_decision_file;
 use crate::error::GpuError;
 use crate::metrics::{GpuCounters, GpuMetricsSnapshot};
 use crate::policy::Policy;
@@ -14,13 +18,17 @@ use ouro_render::config::RenderConfig;
 use ouro_runtime::Job;
 use ouro_system::power::{PlanSource, PowerEvent};
 use owner_loop::{
-    OwnerLoopInit, OwnerLoopState, activate_owner_state, run_owner_loop, subscribe_peer_disconnects,
+    OwnerLoopInit, OwnerLoopState, apply_owner_activation_locked, run_owner_loop,
+    subscribe_peer_disconnects,
 };
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+
+const PERSIST_QUEUE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 
 /// Configuration for starting a [`GpuService`] queued owner instance.
 #[derive(Clone, Debug)]
@@ -74,7 +82,13 @@ impl GpuService {
             GpuError::invalid_argument(format!("ouro-runtime executor unavailable: {err}"))
         })?;
 
-        let initial_reading = plan_source.current().ok();
+        let initial_reading = match plan_source.current() {
+            Ok(reading) => Some(reading),
+            Err(err) => {
+                tracing::debug!(error = %err, "initial power plan reading unavailable");
+                None
+            }
+        };
         let policy = Policy::new(
             config.render_config.clone(),
             config.switchable,
@@ -87,12 +101,37 @@ impl GpuService {
             .unwrap_or_else(|| rustix::process::getuid().as_raw());
         let counters = Arc::new(GpuCounters::default());
         let publishing = Arc::new(AtomicBool::new(false));
+        let persist_path = config.decision_file_path.clone();
+        let persist_queue = exec.serial(
+            "gpu.persist",
+            PERSIST_QUEUE_CAP,
+            persist_path,
+            |decision_file_path, batch: &mut ouro_runtime::Batch<'_, PersistRequest>| {
+                let mut latest: Option<Decision> = None;
+                let mut waiters = Vec::with_capacity(batch.len());
+                for req in batch.drain() {
+                    latest = Some(req.decision);
+                    if let Some(tx) = req.done {
+                        waiters.push(tx);
+                    }
+                }
+                if let Some(dec) = latest {
+                    persist_decision_file_blocking(decision_file_path, &dec);
+                }
+                for tx in waiters {
+                    if tx.send(()).is_err() {
+                        tracing::debug!("gpu decision persist waiter dropped");
+                    }
+                }
+            },
+        );
         let shared = Arc::new(Mutex::new(OwnerSharedState {
             policy,
             processes: ProcessTable::default(),
             rate_limiter: ReportRateLimiter::default(),
             expected_uid,
             decision_file_path: config.decision_file_path.clone(),
+            persist_queue,
             counters: Arc::clone(&counters),
             publishing: Arc::clone(&publishing),
         }));
@@ -103,6 +142,7 @@ impl GpuService {
         // strictly gated on `publishing == true` (set only on `NameEvent::Acquired`).
         let iface = Gpu1Iface {
             state: Arc::clone(&shared),
+            exec: exec.clone(),
         };
         let active_served = Some(bus.serve(GPU1_PATH, iface, GPU1_VERSION)?);
         let active_conn = Some(bus.with(CallOpts::DEFAULT, |c| async move { Ok(c) })?);
@@ -115,14 +155,41 @@ impl GpuService {
         let name_state = Arc::new(Mutex::new(initial_name_state));
 
         let (initial_peer_sub, initial_outcome) = if initial_name_state == NameState::Owner {
-            let outcome = activate_owner_state(
-                &bus,
-                &shared,
-                &plan_source,
-                &config.app_name,
-                config.self_gpu,
-                config.self_state,
-            );
+            let reading = match plan_source.current() {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to read current power plan during initial owner activation"
+                    );
+                    None
+                }
+            };
+            let file = match read_decision_file(&config.decision_file_path) {
+                Ok(f) => f,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to read gpu-decision file during initial owner activation"
+                    );
+                    None
+                }
+            };
+            let (outcome, dec) = {
+                let mut st = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_owner_activation_locked(
+                    &bus,
+                    &mut st,
+                    reading,
+                    file,
+                    &config.app_name,
+                    config.self_gpu,
+                    config.self_state,
+                )
+            };
+            persist_decision_file_blocking(&config.decision_file_path, &dec);
             let peer_sub = subscribe_peer_disconnects(&bus)?;
             (Some(peer_sub), Some(outcome))
         } else {

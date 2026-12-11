@@ -359,10 +359,11 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
         Some(PlanSourceKind::PlatformProfile),
         true,
     );
-    let shared_bus = connect_test_bus(&test_bus.address, 1500);
-    let owner_unique = shared_bus.unique_name().expect("shared bus unique name");
+    let owner_bus = connect_test_bus(&test_bus.address, 1500);
+    let owner_bus_probe = owner_bus.clone();
+    let owner_unique = owner_bus.unique_name().expect("owner bus unique name");
     let service = GpuService::start(
-        shared_bus.clone(),
+        owner_bus,
         Arc::new(plan_src),
         rx,
         GpuServiceConfig {
@@ -379,14 +380,16 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
     .expect("start owner");
     assert!(wait_until(Duration::from_secs(2), || service.is_owner()));
 
+    let client_bus = connect_test_bus(&test_bus.address, 1500);
+    let client_unique = client_bus.unique_name().expect("client bus unique name");
     let mut client = GpuClient::new(
-        shared_bus,
+        client_bus,
         GpuClientConfig {
             app_name: "client-reconnect".to_owned(),
             current_gpu: GpuChoice::Discrete,
             start_generation: 0,
             started_from_sysfs: false,
-            pinned: false,
+            pinned: true,
             integrated_vendor: None,
             render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
             runtime_dir: dir.path().to_path_buf(),
@@ -394,22 +397,69 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
     )
     .expect("create client");
     client
-        .send_report(GpuChoice::Discrete, ProcessState::Ready, "")
+        .send_report(GpuChoice::Discrete, ProcessState::Pinned, "DRI_PRIME")
         .expect("initial report");
+    assert!(wait_until(Duration::from_secs(2), || {
+        service
+            .processes()
+            .iter()
+            .any(|p| p.state == ProcessState::Pinned)
+    }));
 
-    // Drop the shared owner+client bus connection mid-run -> ownership is lost immediately, then
-    // on-demand reconnect re-serves Gpu1, re-acquires tech.moins.Ouro.Gpu, and re-populates
-    // Processes without scheduling a spurious relaunch.
+    // Part A: Drop ONLY the client connection while the owner stays active -> no
+    // NameOwnerChanged(GPU_BUS_NAME) fires on client reconnect, exercising the GetNameOwner
+    // reconnect path so the Pinned record is re-reported.
     test_bus
-        .drop_connection(&owner_unique)
-        .expect("drop shared owner connection");
-    assert!(wait_until(Duration::from_secs(2), || !service.is_owner()));
-
+        .drop_connection(&client_unique)
+        .expect("drop client connection");
+    assert!(wait_until(Duration::from_secs(2), || {
+        service.is_owner()
+            && service
+                .processes()
+                .iter()
+                .all(|p| p.state != ProcessState::Pinned)
+    }));
     assert!(
         wait_until(Duration::from_secs(4), || {
             drop(client.read_remote_decision());
             client.poll_events(Instant::now());
+            service
+                .processes()
+                .iter()
+                .any(|p| p.state == ProcessState::Pinned)
+        }),
+        "client reconnect via GetNameOwner must re-report Pinned record while owner stayed active"
+    );
+    let snap_after_client_reconnect = client
+        .read_remote_snapshot()
+        .expect("Gpu1 snapshot after client reconnect");
+    assert!(
+        snap_after_client_reconnect
+            .processes
+            .iter()
+            .any(|p| p.state == ProcessState::Pinned),
+        "Gpu1.Processes must contain Pinned record after client-only reconnect"
+    );
+    assert!(client.pending_relaunch(true, Instant::now()).is_none());
+
+    // Part B: Drop the owner bus connection mid-run -> ownership is lost immediately, then
+    // on-demand reconnect re-serves Gpu1, re-acquires tech.moins.Ouro.Gpu, and re-populates
+    // Processes without scheduling a spurious relaunch.
+    test_bus
+        .drop_connection(&owner_unique)
+        .expect("drop owner connection");
+    assert!(wait_until(Duration::from_secs(2), || !service.is_owner()));
+
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            drop(owner_bus_probe.name_has_owner(ouro_gpu::GPU_BUS_NAME));
+            drop(client.read_remote_decision());
+            client.poll_events(Instant::now());
             service.is_owner()
+                && service
+                    .processes()
+                    .iter()
+                    .any(|p| p.state == ProcessState::Pinned)
                 && client
                     .last_decision()
                     .is_some_and(|d| d.gpu == GpuChoice::Discrete)
@@ -421,8 +471,10 @@ fn failure_matrix_7_bus_disconnect_and_reconnect_recovers() {
         .expect("Gpu1 properties must be served after reconnect");
     assert_eq!(snap.decision.gpu, GpuChoice::Discrete);
     assert!(
-        !snap.processes.is_empty(),
-        "Gpu1.Processes must be served after reconnect"
+        snap.processes
+            .iter()
+            .any(|p| p.state == ProcessState::Pinned),
+        "Gpu1.Processes must contain Pinned record after owner reconnect"
     );
     // Decision did not change -> no spurious relaunch!
     assert!(client.pending_relaunch(true, Instant::now()).is_none());

@@ -14,10 +14,11 @@ use crate::types::{
 use ouro_ipc::{Props, Target, Version};
 use ouro_system::power::PlanSourceKind;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::oneshot;
 use zbus::object_server::SignalEmitter;
 
 /// Session-bus well-known name owned with `NameMode::Queued` (`CORE-002`, `INTERFACES.md`).
@@ -57,6 +58,63 @@ pub(crate) struct DecisionChangedEvent {
     pub(crate) reason: DecisionReason,
 }
 
+/// Request sent to the serialized `gpu.persist` blocking queue (`R21`).
+pub(crate) struct PersistRequest {
+    pub(crate) decision: Decision,
+    pub(crate) done: Option<oneshot::Sender<()>>,
+}
+
+/// Handle returned by [`OwnerSharedState::enqueue_persist`] so callers can await durability
+/// after releasing `Mutex<OwnerSharedState>` without blocking `ouro-async`.
+pub(crate) enum PersistTicket {
+    Queued(oneshot::Receiver<()>),
+    Fallback { path: PathBuf, decision: Decision },
+}
+
+impl PersistTicket {
+    pub(crate) async fn wait(self, exec: &ouro_runtime::Exec) {
+        match self {
+            Self::Queued(rx) => {
+                if rx.await.is_err() {
+                    tracing::debug!("gpu decision persist waiter closed before completion");
+                }
+            }
+            Self::Fallback { path, decision } => {
+                if let Err(err) = exec
+                    .blocking("gpu.persist", move || {
+                        persist_decision_file_blocking(&path, &decision);
+                    })
+                    .await
+                {
+                    tracing::warn!(error = %err, "fallback decision file persist task failed");
+                }
+            }
+        }
+    }
+}
+
+/// Blocking atomic write of `gpu-decision` (must run off `ouro-async`).
+pub(crate) fn persist_decision_file_blocking(path: &Path, dec: &Decision) {
+    let _span = ouro_runtime::perf_span!("gpu.publish").entered();
+    let file = DecisionFile {
+        decision: dec.gpu,
+        generation: dec.generation,
+        reason: dec.reason,
+        plan: dec.plan,
+        plan_raw: dec.plan_raw.clone(),
+        unusable: dec.unusable.clone(),
+    };
+    if let Err(err) = write_decision_file(path, &file) {
+        tracing::error!(
+            from_gpu = dec.gpu.as_str(),
+            to_gpu = dec.gpu.as_str(),
+            reason = dec.reason.as_str(),
+            error = %err,
+            "failed to persist gpu-decision file"
+        );
+    }
+}
+
 /// Shared mutable state between the exported [`Gpu1Iface`] and the [`crate::GpuService`] loop.
 pub(crate) struct OwnerSharedState {
     pub(crate) policy: Policy,
@@ -64,29 +122,25 @@ pub(crate) struct OwnerSharedState {
     pub(crate) rate_limiter: ReportRateLimiter,
     pub(crate) expected_uid: u32,
     pub(crate) decision_file_path: PathBuf,
+    pub(crate) persist_queue: ouro_runtime::Serial<PersistRequest>,
     pub(crate) counters: Arc<GpuCounters>,
     pub(crate) publishing: Arc<AtomicBool>,
 }
 
 impl OwnerSharedState {
-    pub(crate) fn persist_decision_file(&self, dec: &Decision) {
-        let _span = ouro_runtime::perf_span!("gpu.publish").entered();
-        let file = DecisionFile {
-            decision: dec.gpu,
-            generation: dec.generation,
-            reason: dec.reason,
-            plan: dec.plan,
-            plan_raw: dec.plan_raw.clone(),
-            unusable: dec.unusable.clone(),
-        };
-        if let Err(err) = write_decision_file(&self.decision_file_path, &file) {
-            tracing::error!(
-                from_gpu = dec.gpu.as_str(),
-                to_gpu = dec.gpu.as_str(),
-                reason = dec.reason.as_str(),
-                error = %err,
-                "failed to persist gpu-decision file"
-            );
+    pub(crate) fn enqueue_persist(&self, dec: Decision) -> PersistTicket {
+        let (tx, rx) = oneshot::channel();
+        match self.persist_queue.try_send(PersistRequest {
+            decision: dec,
+            done: Some(tx),
+        }) {
+            Ok(()) => PersistTicket::Queued(rx),
+            Err(ouro_runtime::SendError::Full(req) | ouro_runtime::SendError::Gone(req)) => {
+                PersistTicket::Fallback {
+                    path: self.decision_file_path.clone(),
+                    decision: req.decision,
+                }
+            }
         }
     }
 }
@@ -94,6 +148,7 @@ impl OwnerSharedState {
 /// Exported `tech.moins.Ouro.Gpu1` D-Bus object.
 pub(crate) struct Gpu1Iface {
     pub(crate) state: Arc<Mutex<OwnerSharedState>>,
+    pub(crate) exec: ouro_runtime::Exec,
 }
 
 #[zbus::interface(name = "tech.moins.Ouro.Gpu1")]
@@ -219,7 +274,15 @@ impl Gpu1Iface {
 
         let now = Instant::now();
         let pid = peer.pid.unwrap_or(0);
-        let app = read_proc_comm(pid, &peer.unique_name);
+        let app = if pid == 0 {
+            peer.unique_name.clone()
+        } else {
+            let fallback = peer.unique_name.clone();
+            self.exec
+                .blocking("gpu.proc_comm", move || read_proc_comm(pid, &fallback))
+                .await
+                .unwrap_or_else(|_| peer.unique_name.clone())
+        };
 
         let changed_decision = {
             let mut st = self
@@ -295,9 +358,9 @@ impl Gpu1Iface {
             if count_failure {
                 match st.policy.report_process_state(req.gpu, req.state, now) {
                     PolicyOutput::Changed(dec) => {
-                        st.persist_decision_file(&dec);
+                        let ticket = st.enqueue_persist(dec.clone());
                         st.counters.inc_switches();
-                        Some(dec)
+                        Some((dec, ticket))
                     }
                     PolicyOutput::Pending { .. } | PolicyOutput::Unchanged => None,
                 }
@@ -306,22 +369,24 @@ impl Gpu1Iface {
             }
         };
 
-        if let Some(dec) = changed_decision
-            && let Err(err) = Self::emit_decision_changed(
+        if let Some((dec, ticket)) = changed_decision {
+            ticket.wait(&self.exec).await;
+            if let Err(err) = Self::emit_decision_changed(
                 &emitter,
                 dec.gpu.as_str(),
                 dec.generation,
                 dec.reason.as_str(),
             )
             .await
-        {
-            tracing::error!(
-                to_gpu = dec.gpu.as_str(),
-                generation = dec.generation,
-                reason = dec.reason.as_str(),
-                error = %err,
-                "failed to emit DecisionChanged after Report(Failed)"
-            );
+            {
+                tracing::error!(
+                    to_gpu = dec.gpu.as_str(),
+                    generation = dec.generation,
+                    reason = dec.reason.as_str(),
+                    error = %err,
+                    "failed to emit DecisionChanged after Report(Failed)"
+                );
+            }
         }
 
         Ok(())

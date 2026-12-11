@@ -207,6 +207,11 @@ pub fn decision_file_path() -> Option<PathBuf> {
 
 /// Atomically write [`DecisionFile`] with mode `0600` using `ouro_config::fs` (`R2`).
 pub fn write_decision_file(path: &Path, file: &DecisionFile) -> Result<(), GpuError> {
+    if ouro_runtime::on_async_worker() {
+        return Err(GpuError::decision_format(
+            "write_decision_file must not run on an ouro-async worker (R21)",
+        ));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| GpuError::invalid_argument("decision file path has no parent directory"))?;
@@ -246,6 +251,11 @@ pub fn write_decision_file(path: &Path, file: &DecisionFile) -> Result<(), GpuEr
 /// `Err(GpuError::Decision { .. })` on trust/mode/type/size/format failures so callers fall back
 /// to recomputing locally.
 pub fn read_decision_file(path: &Path) -> Result<Option<DecisionFile>, GpuError> {
+    if ouro_runtime::on_async_worker() {
+        return Err(GpuError::decision_format(
+            "read_decision_file must not run on an ouro-async worker (R21)",
+        ));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| GpuError::decision_format("decision file path has no parent directory"))?;

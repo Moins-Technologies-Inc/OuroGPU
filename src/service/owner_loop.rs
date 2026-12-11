@@ -2,7 +2,7 @@
 
 use super::ControlMsg;
 use crate::dbus_iface::{GPU_BUS_NAME, GPU1_PATH, GPU1_VERSION, Gpu1Iface, OwnerSharedState};
-use crate::decision_file::read_decision_file;
+use crate::decision_file::{DecisionFile, read_decision_file};
 use crate::error::GpuError;
 use crate::policy::PolicyOutput;
 use crate::report::ProcessRecord;
@@ -13,7 +13,7 @@ use ouro_ipc::{
     Subscription,
 };
 use ouro_runtime::Timer;
-use ouro_system::power::{PlanSource, PowerEvent};
+use ouro_system::power::{PlanReading, PlanSource, PowerEvent};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,24 +41,19 @@ pub(super) fn subscribe_peer_disconnects(bus: &Bus) -> Result<Subscription, GpuE
     )?)
 }
 
-pub(super) fn activate_owner_state(
+pub(super) fn apply_owner_activation_locked(
     bus: &Bus,
-    shared: &Arc<Mutex<OwnerSharedState>>,
-    plan_source: &Arc<dyn PlanSource>,
+    st: &mut OwnerSharedState,
+    reading: Option<PlanReading>,
+    file: Option<DecisionFile>,
     app_name: &str,
     self_gpu: GpuChoice,
     self_state: ProcessState,
-) -> ActivationOutcome {
-    let reading = plan_source.current().ok();
+) -> (ActivationOutcome, Decision) {
     let unique = bus
         .unique_name()
         .unwrap_or_else(|| format!(":self.{}", std::process::id()));
     let now = Instant::now();
-
-    let mut st = shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = read_decision_file(&st.decision_file_path).ok().flatten();
     let file_decision = file.as_ref().map(|f| f.decision);
 
     if let Some(ref persisted) = file {
@@ -113,7 +108,6 @@ pub(super) fn activate_owner_state(
         gen_val,
     );
     let dec = st.policy.current().clone();
-    st.persist_decision_file(&dec);
     if emit_changed.is_some() {
         st.counters.inc_switches();
     }
@@ -125,10 +119,13 @@ pub(super) fn activate_owner_state(
         "GPU decision owner elected"
     );
 
-    ActivationOutcome {
-        emit_changed,
-        pending_deadline,
-    }
+    (
+        ActivationOutcome {
+            emit_changed,
+            pending_deadline,
+        },
+        dec,
+    )
 }
 
 pub(super) struct OwnerLoopState {
@@ -242,14 +239,88 @@ impl OwnerLoopState {
         if self.publishing.load(Ordering::Acquire) {
             return;
         }
-        let outcome = activate_owner_state(
-            &self.bus,
-            &self.shared,
-            &self.plan_source,
-            &self.app_name,
-            self.self_gpu,
-            self.self_state,
-        );
+        let plan_source = Arc::clone(&self.plan_source);
+        let reading = match self
+            .exec
+            .blocking("gpu.plan_read", move || plan_source.current())
+            .await
+        {
+            Ok(Ok(r)) => Some(r),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to read current power plan during owner activation"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "plan read blocking task failed during owner activation"
+                );
+                None
+            }
+        };
+
+        let decision_path = {
+            let st = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.decision_file_path.clone()
+        };
+        let file = match self
+            .exec
+            .blocking("gpu.decision_read", move || {
+                read_decision_file(&decision_path)
+            })
+            .await
+        {
+            Ok(Ok(f)) => f,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to read gpu-decision file during owner activation"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "decision file read blocking task failed during owner activation"
+                );
+                None
+            }
+        };
+
+        if self.publishing.load(Ordering::Acquire)
+            || self
+                .guard
+                .as_ref()
+                .is_some_and(|g| g.state() == NameState::Lost)
+        {
+            return;
+        }
+
+        let (outcome, persist_ticket) = {
+            let mut st = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (outcome, dec) = apply_owner_activation_locked(
+                &self.bus,
+                &mut st,
+                reading,
+                file,
+                &self.app_name,
+                self.self_gpu,
+                self.self_state,
+            );
+            let ticket = st.enqueue_persist(dec);
+            (outcome, ticket)
+        };
+
+        persist_ticket.wait(&self.exec).await;
         self.set_name_state(NameState::Owner);
         if self.conn_stream.is_none() {
             self.conn_stream = self.active_conn.as_ref().map(zbus::MessageStream::from);
@@ -330,12 +401,16 @@ impl OwnerLoopState {
         let old_guard = self.guard.take();
         let bus = self.bus.clone();
         let shared = Arc::clone(&self.shared);
+        let iface_exec = self.exec.clone();
 
         let rebound = self
             .exec
             .blocking("gpu.reconnect", move || -> Result<_, GpuError> {
                 drop(old_guard);
-                let iface = Gpu1Iface { state: shared };
+                let iface = Gpu1Iface {
+                    state: shared,
+                    exec: iface_exec,
+                };
                 let served = bus.serve(GPU1_PATH, iface, GPU1_VERSION)?;
                 let conn = bus.with(CallOpts::DEFAULT, |c| async move { Ok(c) })?;
                 let guard = bus.own_name(GPU_BUS_NAME, NameMode::Queued)?;
@@ -378,14 +453,16 @@ impl OwnerLoopState {
         match out {
             PolicyOutput::Changed(dec) => {
                 self.debounce_timer.take();
-                {
+                let ticket = {
                     let st = self
                         .shared
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.persist_decision_file(&dec);
+                    let ticket = st.enqueue_persist(dec.clone());
                     st.counters.inc_switches();
-                }
+                    ticket
+                };
+                ticket.wait(&self.exec).await;
                 if let Some(conn) = self.active_conn.as_ref() {
                     emit_decision_changed(conn, &dec).await;
                 }
@@ -547,11 +624,33 @@ pub(super) async fn run_owner_loop(
                         st.policy.on_ac_changed(!on_battery, Instant::now())
                     }
                     PowerEvent::PrepareForSleep(false) => {
-                        if let Ok(reading) = state.plan_source.current() {
-                            let mut st = state.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            st.policy.on_plan_reading(reading, Instant::now())
-                        } else {
-                            PolicyOutput::Unchanged
+                        let plan_source = Arc::clone(&state.plan_source);
+                        match state
+                            .exec
+                            .blocking("gpu.plan_read", move || plan_source.current())
+                            .await
+                        {
+                            Ok(Ok(reading)) => {
+                                let mut st = state
+                                    .shared
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.policy.on_plan_reading(reading, Instant::now())
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to re-read power plan after PrepareForSleep(false)"
+                                );
+                                PolicyOutput::Unchanged
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "power plan read blocking task failed after PrepareForSleep(false)"
+                                );
+                                PolicyOutput::Unchanged
+                            }
                         }
                     }
                     _ => PolicyOutput::Unchanged,

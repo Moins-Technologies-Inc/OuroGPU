@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{FakePlanSource, connect_test_bus, switchable_render_config, wait_until};
+use common::{
+    BusUsingPlanSource, FakePlanSource, connect_test_bus, switchable_render_config, wait_until,
+};
 use ouro_gpu::{
     DecisionReason, GPU_BUS_NAME, GpuChoice, GpuClient, GpuClientConfig, GpuService,
     GpuServiceConfig, ProcessState, read_decision_file,
@@ -602,6 +604,129 @@ fn report_failed_before_activation_marks_gpu_unusable_on_handover() {
     );
     assert_eq!(dec.gpu, GpuChoice::Integrated);
     assert_eq!(dec.reason, DecisionReason::Unusable);
+
+    owner2.stop();
+}
+
+#[test]
+fn prepare_for_sleep_false_offloads_plan_source_current_off_async_worker() {
+    let test_bus = TestBus::session_like().expect("start TestBus");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let decision_path = dir.path().join("ouro/gpu-decision");
+
+    let (plan_src, rx) = BusUsingPlanSource::new(
+        connect_test_bus(&test_bus.address, 1500),
+        Some(PowerPlan::Performance),
+        "performance",
+        Some(PlanSourceKind::PowerProfilesDaemon),
+        true,
+    );
+    let service = GpuService::start(
+        connect_test_bus(&test_bus.address, 1500),
+        Arc::new(plan_src.clone()),
+        rx,
+        GpuServiceConfig {
+            app_name: "owner-resume-ipc".to_owned(),
+            render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
+            switchable: true,
+            initial_on_ac: false,
+            decision_file_path: decision_path,
+            expected_uid: None,
+            self_gpu: GpuChoice::Discrete,
+            self_state: ProcessState::Ready,
+        },
+    )
+    .expect("start service");
+    assert!(wait_until(Duration::from_secs(2), || service.is_owner()));
+    assert_eq!(service.current_decision().gpu, GpuChoice::Discrete);
+
+    plan_src.emit_resume(Some(PowerPlan::PowerSaver), "power-saver");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            service.current_decision().gpu == GpuChoice::Integrated
+        }),
+        "PrepareForSleep(false) must offload PlanSource::current() off ouro-async (reentrant={}, async_calls={})",
+        plan_src.reentrant_errors(),
+        plan_src.async_worker_calls(),
+    );
+    assert_eq!(plan_src.reentrant_errors(), 0);
+    assert_eq!(plan_src.async_worker_calls(), 0);
+
+    service.stop();
+}
+
+#[test]
+fn queued_handover_offloads_plan_source_current_off_async_worker() {
+    let test_bus = TestBus::session_like().expect("start TestBus");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let decision_path = dir.path().join("ouro/gpu-decision");
+
+    let (plan1, rx1) = FakePlanSource::new(
+        Some(PowerPlan::Performance),
+        "performance",
+        Some(PlanSourceKind::PowerProfilesDaemon),
+        true,
+    );
+    let (plan2, rx2) = BusUsingPlanSource::new(
+        connect_test_bus(&test_bus.address, 1500),
+        Some(PowerPlan::Performance),
+        "performance",
+        Some(PlanSourceKind::PowerProfilesDaemon),
+        true,
+    );
+
+    let owner1 = GpuService::start(
+        connect_test_bus(&test_bus.address, 1500),
+        Arc::new(plan1),
+        rx1,
+        GpuServiceConfig {
+            app_name: "owner-1".to_owned(),
+            render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
+            switchable: true,
+            initial_on_ac: false,
+            decision_file_path: decision_path.clone(),
+            expected_uid: None,
+            self_gpu: GpuChoice::Discrete,
+            self_state: ProcessState::Ready,
+        },
+    )
+    .expect("start owner1");
+    assert!(wait_until(Duration::from_secs(2), || owner1.is_owner()));
+
+    let owner2 = GpuService::start(
+        connect_test_bus(&test_bus.address, 1500),
+        Arc::new(plan2.clone()),
+        rx2,
+        GpuServiceConfig {
+            app_name: "owner-2".to_owned(),
+            render_config: switchable_render_config(0, SwitchVisiblePolicy::Defer, 600),
+            switchable: true,
+            initial_on_ac: false,
+            decision_file_path: decision_path,
+            expected_uid: None,
+            self_gpu: GpuChoice::Discrete,
+            self_state: ProcessState::Ready,
+        },
+    )
+    .expect("start owner2");
+    assert_eq!(owner2.name_state(), NameState::InQueue);
+
+    // Plan changes while owner2 is queued (no PowerEvent::Plan delivered to owner2).
+    plan2.set_reading_silently(Some(PowerPlan::PowerSaver), "power-saver");
+    owner1.stop();
+
+    assert!(wait_until(Duration::from_secs(2), || owner2.is_owner()));
+    assert_eq!(
+        plan2.reentrant_errors(),
+        0,
+        "activate_owner must not call PlanSource::current() on ouro-async"
+    );
+    assert_eq!(plan2.async_worker_calls(), 0);
+    assert_eq!(
+        owner2.current_decision().gpu,
+        GpuChoice::Integrated,
+        "owner2 must apply fresh PlanSource::current() reading on InQueue -> Owner handover"
+    );
 
     owner2.stop();
 }

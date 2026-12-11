@@ -542,7 +542,7 @@ fn cleanup_stale_handoff_rejects_symlink_fifo_and_oversized_file() {
     let ouro_dir = dir.path().join("ouro");
     std::fs::create_dir_all(&ouro_dir).expect("mkdir ouro");
 
-    // 1. Symlink -> must fail and leave both target and symlink untouched.
+    // 1. Absolute symlink -> must fail and leave both target and symlink untouched.
     let real_target = ouro_dir.join("real-target.handoff");
     std::fs::write(&real_target, "generation=1\n").expect("write target");
     let link_path = ouro_dir.join("symlink.handoff");
@@ -553,6 +553,21 @@ fn cleanup_stale_handoff_rejects_symlink_fifo_and_oversized_file() {
         "symlink handoff must be rejected, got {sym_res:?}"
     );
     assert!(real_target.exists(), "symlink target must not be deleted");
+
+    // 1b. Same-directory relative symlink -> exercises NOFOLLOW / RESOLVE_NO_SYMLINKS
+    // independently of RESOLVE_BENEATH.
+    let rel_link_path = ouro_dir.join("rel-symlink.handoff");
+    std::os::unix::fs::symlink("real-target.handoff", &rel_link_path)
+        .expect("create relative symlink");
+    let rel_sym_res = cleanup_stale_handoff(&rel_link_path, 5);
+    assert!(
+        rel_sym_res.is_err(),
+        "relative symlink handoff must be rejected, got {rel_sym_res:?}"
+    );
+    assert!(
+        real_target.exists(),
+        "relative symlink target must not be deleted"
+    );
 
     // 2. FIFO -> must fail immediately without blocking.
     let fifo_path = ouro_dir.join("fifo.handoff");
